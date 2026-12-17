@@ -1,0 +1,405 @@
+---
+title: "Vaccine Hesitancy Analysis"
+author: "Moses Otieno"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+output: 
+  word_document: 
+    reference_docx: "../reports/template.docx"
+knit: (function(inputFile, encoding) {
+    rmarkdown::render(inputFile, encoding = encoding, 
+    output_dir = "../reports/")
+  })
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, ft.align = "left", warning = FALSE)
+options(gtsummary.tbl_summary.percent_fun = 
+          function(x) sprintf(x * 100, fmt='%#.1f'))
+```
+
+
+```{r}
+library(tidyverse)
+library(janitor)
+library(gtsummary)
+library(flextable)
+library(officer)
+library(dmngt)
+library(lubridate)
+library(dlookr)
+library(patchwork)
+library(lubridate)
+```
+
+
+```{r}
+hpv <- read_rds("../data/hpv_clean.rds")
+
+```
+
+
+
+
+```{r}
+
+
+hpv_labels <- labels_keep(hpv)
+hpv <- hpv |> 
+  mutate(age = as.numeric(age))
+
+
+hpv <- labels_restore(hpv, hpv_labels)
+
+
+```
+
+```{r functions}
+gentable <- function(data = hpv, variables) {
+  
+
+t1 <- data %>% 
+  remove_empty(which = c("cols")) |> 
+  select(any_of(variables)) %>% 
+  tbl_summary( type = list(
+               where(is.factor) ~ "categorical",
+               where(is.numeric) ~ "continuous"),
+               missing = "no",
+               digits = list(all_categorical() ~ c(0, 1)),
+               #statistic = list(where(is.Date) ~ "{date_iq_range}"),
+               
+               ) %>% 
+  bold_labels() 
+
+ 
+
+t2 <- hpv %>% 
+  select(all_of(variables), hesitancy) %>% 
+  tbl_summary(by = hesitancy,
+    missing = "no",
+    percent = "row",
+    type = list(where(is.factor) ~ "categorical",
+               where(is.numeric) ~ "continuous")) %>%
+  bold_labels() %>% 
+  modify_header(label = "**Variable**") %>% 
+  add_p(pvalue = function(x) style_pvalue(x, digits = 3)) %>%
+  bold_labels() %>%
+  bold_p()
+
+table1_final <- tbl_merge(
+  tbls = list(t1, t2),
+  tab_spanner = c("**Overall**", "**Vaccine hesitancy**")
+) %>% 
+  modify_header(label = "**Variable**") |> 
+  modify_footnote(everything() ~ NA) |> 
+  as_flex_table() %>% 
+  font(fontname = "Calibri", part = "all") %>%
+  autofit() %>%
+  padding(padding = 1, part = "all") %>% 
+  fontsize(size = 10)
+
+
+table1_final
+}
+
+# ---- Wald confidence intervals
+
+waldci <- function(x, exponentiate =  TRUE, conf.level = 0.95, ...) {
+  dplyr::bind_cols(
+    broom::tidy(x, exponentiate = exponentiate, conf.int = FALSE),
+    # calculate the confidence intervals, and save them in a tibble
+    exp(stats::confint.default(x)) %>%
+      tibble::as_tibble() %>%
+      rlang::set_names(c("conf.low", "conf.high"))  )
+}
+
+
+# ---- Binary logistic regression 
+
+binary.regress <- function(outcome, var) {
+
+wash_consented %>% 
+  select(all_of({{var}}), {{outcome}}) %>%
+  drop_na({{outcome}}) %>% 
+  tbl_uvregression(tidy_fun = waldci,
+    method = glm,
+    y = {{outcome}},
+    method.args = list(family = binomial),
+    exponentiate = TRUE,
+    pvalue_fun = function(x) style_pvalue(x, digits = 2)
+  ) %>% 
+  bold_p() %>%
+  bold_p(t = 0.05) %>%
+  bold_labels() %>% 
+  modify_header(label = "**Variable**",
+                estimate = "**unadjusted OR**") %>% 
+  
+  modify_table_styling(
+    columns = c("ci", "estimate", "conf.low"),
+    rows = reference_row %in% TRUE,
+    missing_symbol = "Ref"
+  )   %>% 
+  modify_column_hide(stat_n)  
+  
+}
+
+
+#---- Multivariate logistic regression model
+
+mvariate.regress <- function(outcome, covariates) {
+  form <- paste(outcome, "~",
+                paste(covariates, collapse = " + "))
+  
+  model1 <- glm(as.formula(form),
+      data = wash_consented, family = binomial) 
+  
+
+  step.model <- MASS::stepAIC(model1, direction = "both",
+                              trace=0
+                              #  scope = list(lower = ~ wsp08,
+                              #               upper =  model1)
+  )
+  
+ step.model  %>% 
+    tbl_regression(tidy_fun = waldci,
+    exponentiate = TRUE
+  ) %>%
+  bold_p() %>%
+  bold_p(t = 0.05) %>%
+  bold_labels() %>% 
+  modify_header(label = "**Variable**",
+                estimate = "**adjusted OR**") %>% 
+  modify_table_styling(
+    columns = c("ci","estimate", "conf.low"),
+    rows = reference_row %in% TRUE,
+    missing_symbol = "Ref"
+  )  
+
+}
+
+publication_boxplot <- function(
+    data,
+    group_var,
+    outcome = "age",
+    x_label = NULL,
+    y_label = "Age (years)",
+    fill_color = "#B8D4E3",
+    save = FALSE,
+    filename = NULL,
+    width = 7,
+    height = 5
+) {
+
+  # Validate variables
+  if (!all(c(group_var, outcome) %in% names(data))) {
+    stop("One or more specified variables do not exist in the dataset.")
+  }
+
+  # Prepare data
+  plot_data <- data |>
+    filter(
+      !is.na(.data[[group_var]]),
+      !is.na(.data[[outcome]])
+    ) |>
+    mutate(
+      !!group_var := as.factor(.data[[group_var]])
+    )
+
+  if (nrow(plot_data) == 0) {
+    stop("No complete observations available for plotting.")
+  }
+
+  if (!is.numeric(plot_data[[outcome]])) {
+    stop("The outcome variable must be numeric.")
+  }
+
+  # Calculate sample sizes
+  sample_sizes <- plot_data |>
+    count(.data[[group_var]], name = "n") |>
+    mutate(
+      axis_label = paste0(
+        .data[[group_var]],
+        "\n(n = ", n, ")"
+      )
+    )
+
+  # Create axis labels
+  axis_labels <- setNames(
+    sample_sizes$axis_label,
+    as.character(sample_sizes[[group_var]])
+  )
+
+  # Default axis label
+  if (is.null(x_label)) {
+    x_label <- gsub("_", " ", group_var)
+  }
+
+  # Create box plot
+  p <- ggplot(
+    plot_data,
+    aes(
+      x = .data[[group_var]],
+      y = .data[[outcome]]
+    )
+  ) +
+
+    geom_boxplot(
+      width = 0.55,
+      fill = fill_color,
+      color = "#263238",
+      linewidth = 0.6,
+      outlier.shape = 21,
+      outlier.fill = "#C44E52",
+      outlier.color = "#C44E52",
+      outlier.size = 1.8,
+      outlier.alpha = 0.75
+    ) +
+
+    scale_x_discrete(
+      labels = axis_labels,
+      drop = TRUE
+    ) +
+
+    labs(
+      x = x_label,
+      y = y_label
+    ) +
+
+    theme_classic(base_size = 12) +
+
+    theme(
+      axis.title.x = element_text(
+        size = 12,
+        face = "bold",
+        margin = margin(t = 12)
+      ),
+
+      axis.title.y = element_text(
+        size = 12,
+        face = "bold",
+        margin = margin(r = 12)
+      ),
+
+      axis.text.x = element_text(
+        size = 10.5,
+        color = "#263238",
+        lineheight = 1.2,
+        margin = margin(t = 8)
+      ),
+
+      axis.text.y = element_text(
+        size = 11,
+        color = "#263238"
+      ),
+
+      axis.line = element_line(
+        color = "#263238",
+        linewidth = 0.5
+      ),
+
+      axis.ticks = element_line(
+        color = "#263238",
+        linewidth = 0.4
+      ),
+
+      panel.grid = element_blank(),
+
+      plot.background = element_rect(
+        fill = "white",
+        color = NA
+      ),
+
+      plot.margin = margin(
+        15, 20, 15, 15
+      )
+    )
+
+  # Export figures if requested
+  if (save) {
+
+    if (is.null(filename)) {
+      filename <- paste0(
+        "Boxplot_",
+        outcome,
+        "_by_",
+        group_var
+      )
+    }
+
+    ggsave(
+      filename = paste0(filename, ".tiff"),
+      plot = p,
+      width = width,
+      height = height,
+      units = "in",
+      dpi = 600,
+      compression = "lzw",
+      bg = "white"
+    )
+
+    ggsave(
+      filename = paste0(filename, ".pdf"),
+      plot = p,
+      width = width,
+      height = height,
+      units = "in",
+      bg = "white"
+    )
+  }
+
+  return(p)
+}
+
+
+min_age <- min(hpv$age, na.rm = TRUE)
+max_age <- max(hpv$age, na.rm = TRUE)
+
+miss_age <- sum(is.na(hpv$age))
+```
+
+
+# Demographic characteristics of the participants
+The youngest participant in our study was `r min_age` and the oldest one was `r max_age`. `r miss_age` did not have information on their age. 
+
+
+```{r}
+
+
+
+demovars <- c("Age",
+"Sex",
+"Occupation",
+"Education_level",
+"Marital_status",
+"Denomination")
+
+demovars <- janitor::make_clean_names(demovars)
+
+
+gentable(hpv, demovars)
+
+
+
+
+```
+
+# Table 1 Refined
+
+
+```{r}
+hpv <- hpv |> 
+  mutate(education_level = fct_collapse(education_level, "Primary level/None" = c("No formal education (not able to read and write)", "Primary level")),
+         marital_status = fct_relevel(marital_status, c("Single", "Married", "Divorced/Separated", "Widow/Widower")),
+         marital_status = fct_collapse(marital_status, "Widowed/Divorced" = c("Widow/Widower", "Divorced/Separated")),
+         denomination = fct_collapse(denomination, "Protestant" = c("Protestant", "Seventh-Day Adventist"), "African Tradtional Church" = c("Legio Maria", "Roho Church")),
+         denomination = fct_relevel(denomination, c("Catholic", "Protestant")))
+
+
+
+
+hpv <- labels_restore(hpv, hpv_labels)
+
+gentable(hpv, demovars)
+
+
+```
+

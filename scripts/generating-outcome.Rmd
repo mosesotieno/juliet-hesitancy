@@ -1,0 +1,471 @@
+---
+title: "HPV Study"
+author: "Moses Otieno"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+output: 
+  word_document: 
+    reference_docx: "../reports/template.docx"
+knit: (function(inputFile, encoding) {
+    rmarkdown::render(inputFile, encoding = encoding, 
+    output_dir = "../reports/")
+  })
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, ft.align = "left", warning = FALSE)
+options(gtsummary.tbl_summary.percent_fun = 
+          function(x) sprintf(x * 100, fmt='%#.1f'))
+```
+
+
+```{r}
+library(tidyverse)
+library(janitor)
+library(gtsummary)
+library(flextable)
+library(officer)
+library(dmngt)
+library(lubridate)
+library(dlookr)
+library(patchwork)
+library(lubridate)
+```
+
+
+```{r}
+hpv <- read_rds("../data/hpv.rds")
+
+```
+
+```{r functions}
+date_iq_range <-  \(x) quantile(x, probs=c(.25, .75), type=1, na.rm = TRUE) |>
+  paste0(collapse='-to-')
+
+
+genvarsum <- function(data = partner, vars){
+  
+  t1 <- data  |> 
+    select(all_of(vars)) |> 
+    diagnose() |> 
+    filter(missing_count>0) |> 
+    mutate(missing_percent = round(missing_percent, 1)) |> 
+    arrange(desc(missing_percent)) 
+  
+if(nrow(t1)>0){
+  t1 |> 
+    select(!unique_rate) |> 
+    flextable() |> 
+    theme_box() |> 
+    flextable::font(fontname = "Calibri", part = "all") %>%
+    flextable::padding(padding = 1, part = "all") %>% 
+    bold(part = "header") %>% 
+    bg(bg = "gray", part = "header") |> 
+    bg(i = ~ missing_percent > 70, bg = "#D3A5A5") %>%  
+    color(i = ~ missing_percent > 70, color = "black") %>%  
+    bold(i = ~ missing_percent > 70, bold = TRUE) |> 
+    bg(i = ~ between(missing_percent, 1, 70), bg = "orange") %>%  
+    color(i = ~ between(missing_percent, 1, 70), color = "black") %>%  
+    bold(i = ~ between(missing_percent, 1, 70), bold = TRUE) |>
+    autofit()
+}else{
+  cat("We do not have a variable with missing information")
+}
+ 
+
+}
+
+gentable <- function(data = partner, variables, strata = "facility_name") {
+  
+  tabstitle <- switch (strata,
+    "facility_name" =  "Facility",
+    "age_cat" = "Age"
+  )
+  
+t1 <- data %>% 
+  remove_empty(which = c("cols")) |> 
+  select(any_of(variables), -strata) %>% 
+  tbl_summary( type = list(
+               where(is.factor) ~ "categorical",
+               where(is.numeric) ~ "continuous"),
+               missing_text =  "Missing",
+               digits = list(all_categorical() ~ c(0, 1)),
+               #statistic = list(where(is.Date) ~ "{date_iq_range}"),
+               
+               ) %>% 
+  bold_labels() 
+
+
+t2 <- data %>%
+  remove_empty(which = c("cols")) |> 
+  select(any_of(variables), strata) %>% 
+  tbl_summary(
+    by = {{strata}},
+    type = list(
+                where(is.factor) ~ "categorical",
+                where(is.numeric) ~ "continuous"),
+    
+    missing_text = "Missing",
+    digits = list(all_categorical() ~ c(0, 1)),
+    
+    #statistic = list(where(is.Date) ~ "{date_iq_range}"),
+    
+  )  |> 
+  bold_labels() 
+ 
+
+
+table1_final <- tbl_merge(
+  tbls = list(t1, t2),
+  tab_spanner = c("**Overall**", tabstitle)
+) %>%
+  bold_labels() %>%
+  modify_header(label = "**Variable**") %>% 
+  modify_footnote(everything() ~ NA) %>% 
+  gtsummary::as_flex_table() %>%
+  theme_box() %>% 
+  align(i = 1, align = "center", part = "header") %>% 
+  flextable::font(fontname = "Calibri", part = "all") %>%
+  flextable::padding(padding = 1, part = "all") %>% 
+  bold(part = "header") %>% 
+  bg(bg = "gray", part = "header")
+
+table1_final
+
+}
+
+
+draw_plot <- function(dataset, variable, plttitle, xtitle){
+  
+  dataset_name <- deparse(substitute(dataset))
+  
+  caption_title <- switch (dataset_name,
+    "enrollment" = "Data Source: Enrollment Dataset",
+    "followup" = "Data Source: Follow up Dataset",
+    "costing" = "Data Source: Costing Dataset"
+  )
+  
+  dataset |> 
+    filter(partner_country == params$partner_country) |> 
+    ggplot(aes(x = {{variable}})) +
+    geom_histogram(binwidth = 5, fill = "#1f78b4", color = "white", alpha = 0.8) +
+    facet_wrap(~facility, labeller = label_value) +
+    theme_minimal(base_size = 14) +
+    labs(
+      title = plttitle,
+      x = xtitle,
+      y = "Count",
+      caption = caption_title
+    ) +
+      theme(
+      strip.background = element_rect(fill = "#1f78b4", color = NA),
+      strip.text = element_text(color = "white", face = "bold"),
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(hjust = 0.5, face = "bold", size = 16))
+
+}
+
+
+
+publication_boxplot <- function(
+    data,
+    group_var,
+    outcome = "age",
+    x_label = NULL,
+    y_label = "Age (years)",
+    fill_color = "#B8D4E3",
+    save = FALSE,
+    filename = NULL,
+    width = 7,
+    height = 5
+) {
+
+  # Validate variables
+  if (!all(c(group_var, outcome) %in% names(data))) {
+    stop("One or more specified variables do not exist in the dataset.")
+  }
+
+  # Prepare data
+  plot_data <- data |>
+    filter(
+      !is.na(.data[[group_var]]),
+      !is.na(.data[[outcome]])
+    ) |>
+    mutate(
+      !!group_var := as.factor(.data[[group_var]])
+    )
+
+  if (nrow(plot_data) == 0) {
+    stop("No complete observations available for plotting.")
+  }
+
+  if (!is.numeric(plot_data[[outcome]])) {
+    stop("The outcome variable must be numeric.")
+  }
+
+  # Calculate sample sizes
+  sample_sizes <- plot_data |>
+    count(.data[[group_var]], name = "n") |>
+    mutate(
+      axis_label = paste0(
+        .data[[group_var]],
+        "\n(n = ", n, ")"
+      )
+    )
+
+  # Create axis labels
+  axis_labels <- setNames(
+    sample_sizes$axis_label,
+    as.character(sample_sizes[[group_var]])
+  )
+
+  # Default axis label
+  if (is.null(x_label)) {
+    x_label <- gsub("_", " ", group_var)
+  }
+
+  # Create box plot
+  p <- ggplot(
+    plot_data,
+    aes(
+      x = .data[[group_var]],
+      y = .data[[outcome]]
+    )
+  ) +
+
+    geom_boxplot(
+      width = 0.55,
+      fill = fill_color,
+      color = "#263238",
+      linewidth = 0.6,
+      outlier.shape = 21,
+      outlier.fill = "#C44E52",
+      outlier.color = "#C44E52",
+      outlier.size = 1.8,
+      outlier.alpha = 0.75
+    ) +
+
+    scale_x_discrete(
+      labels = axis_labels,
+      drop = TRUE
+    ) +
+
+    labs(
+      x = x_label,
+      y = y_label
+    ) +
+
+    theme_classic(base_size = 12) +
+
+    theme(
+      axis.title.x = element_text(
+        size = 12,
+        face = "bold",
+        margin = margin(t = 12)
+      ),
+
+      axis.title.y = element_text(
+        size = 12,
+        face = "bold",
+        margin = margin(r = 12)
+      ),
+
+      axis.text.x = element_text(
+        size = 10.5,
+        color = "#263238",
+        lineheight = 1.2,
+        margin = margin(t = 8)
+      ),
+
+      axis.text.y = element_text(
+        size = 11,
+        color = "#263238"
+      ),
+
+      axis.line = element_line(
+        color = "#263238",
+        linewidth = 0.5
+      ),
+
+      axis.ticks = element_line(
+        color = "#263238",
+        linewidth = 0.4
+      ),
+
+      panel.grid = element_blank(),
+
+      plot.background = element_rect(
+        fill = "white",
+        color = NA
+      ),
+
+      plot.margin = margin(
+        15, 20, 15, 15
+      )
+    )
+
+  # Export figures if requested
+  if (save) {
+
+    if (is.null(filename)) {
+      filename <- paste0(
+        "Boxplot_",
+        outcome,
+        "_by_",
+        group_var
+      )
+    }
+
+    ggsave(
+      filename = paste0(filename, ".tiff"),
+      plot = p,
+      width = width,
+      height = height,
+      units = "in",
+      dpi = 600,
+      compression = "lzw",
+      bg = "white"
+    )
+
+    ggsave(
+      filename = paste0(filename, ".pdf"),
+      plot = p,
+      width = width,
+      height = height,
+      units = "in",
+      bg = "white"
+    )
+  }
+
+  return(p)
+}
+```
+
+### Variables with Missing Values
+
+```{r enroll-section-1-sum, results='asis'}
+
+  genvarsum (hpv, names(hpv))
+```
+
+
+
+# Defining outcome
+
+Reaction_to_daughter_vaccination
+
+```{r}
+
+ah_vals <- paste0("Seek for a second opinion","|","Ask for more information before deciding","|", "Decide not to vaccinate her")
+
+hpv <- hpv |> 
+   mutate(reaction_var = ifelse(str_detect(reaction_to_daughter_vaccination, ah_vals), "Yes", "No"),
+          reaction_var = as.factor(reaction_var))
+
+attr(hpv[['reaction_var']], 'label') <- "Reaction to daughter vaccination outcome"
+
+ hpv |> 
+    select(reaction_var, reaction_to_daughter_vaccination) |> 
+    tbl_summary(type = list(everything() ~ "categorical"), by = reaction_var) |> 
+   bold_labels() |> 
+    modify_header(label = "**Variable**") %>%
+  as_flex_table() |>
+  add_header_lines(values = "Vaccine Hesitancy") |>
+  theme_box() |>
+  flextable::font(fontname = "Calibri", part = "all") |>
+  flextable::padding(padding = 1, part = "all") |>
+  bold(part = "header") |>
+  align(i = 1, align = "center", part = "header") |>
+  bg(bg = "gray", part = "header") |>
+  autofit()
+
+```
+
+Opinion_to_others
+```{r}
+
+hpv <- hpv |> 
+  mutate(opinion_outcome = ifelse(opinion_to_others == "Encourage them to vaccinate their daughter", "No", "Yes") )
+
+attr(hpv[['opinion_outcome']], 'label') <- "Opinion to others outcome"
+
+hpv |>
+  select(opinion_outcome, opinion_to_others) |>
+  tbl_summary(
+    type = list(everything() ~ "categorical"),
+    by = opinion_outcome
+  ) |>
+   modify_header(label = "**Variable**") %>%
+  as_flex_table() |>
+  add_header_lines(values = "Vaccine Hesitancy") |>
+  theme_box() |>
+  flextable::font(fontname = "Calibri", part = "all") |>
+  flextable::padding(padding = 1, part = "all") |>
+  bold(part = "header") |>
+  align(i = 1, align = "center", part = "header") |>
+  bg(bg = "gray", part = "header") |>
+  autofit()
+
+```
+
+Reason_for_encouraging_discoure
+```{r}
+hpv <- hpv |> 
+  mutate(disclosure_outcome = ifelse(str_detect(reason_for_encouraging_discoure, "To protect their daughter "), "No", "Yes"))
+
+
+attr(hpv[['disclosure_outcome']], 'label') <- "Reason for encouraging disclosure outcome"
+
+
+ hpv |> 
+    select(disclosure_outcome, reason_for_encouraging_discoure) |> 
+    tbl_summary(type = list(everything() ~ "categorical"), by = disclosure_outcome) |> 
+   modify_header(label = "**Variable**") %>%
+  as_flex_table() |>
+  add_header_lines(values = "Vaccine Hesitancy") |>
+  theme_box() |>
+  flextable::font(fontname = "Calibri", part = "all") |>
+  flextable::padding(padding = 1, part = "all") |>
+  bold(part = "header") |>
+  align(i = 1, align = "center", part = "header") |>
+  bg(bg = "gray", part = "header") |>
+  autofit()
+```
+
+
+# Outcome
+
+
+```{r}
+hpv <- hpv |> 
+  mutate(hesitancy = ifelse(reaction_var == "Yes" | opinion_outcome == "Yes" | disclosure_outcome == "Yes", "Yes", "No")) 
+
+
+hpv |> 
+  select(reaction_var, opinion_outcome, disclosure_outcome, hesitancy) |> 
+  tbl_summary(type = list(everything() ~ "categorical"), by = hesitancy) |> 
+  modify_header(label = "**Variable**") %>%
+  as_flex_table() |>
+  add_header_lines(values = "Vaccine Hesitancy") |>
+  theme_box() |>
+  flextable::font(fontname = "Calibri", part = "all") |>
+  flextable::padding(padding = 1, part = "all") |>
+  bold(part = "header") |>
+  align(i = 1, align = "center", part = "header") |>
+  bg(bg = "gray", part = "header") |>
+  autofit()
+
+
+prev_hesitant <- nrow(filter(hpv, hesitancy == "Yes"))
+ndauters <- hpv |> nrow()
+prev_hesitant_pct <- prev_hesitant/nrow(hpv)
+
+attr(hpv[['hesitancy']], 'label') <- "Vaccine hesitancy"
+
+
+write_rds(hpv, "../data/hpv_clean.rds")
+
+```
+
+out of `r ndauters` participants in your dataset, `r prev_hesitant` showed vaccine hesitancy representing an overall prevalence of `r prev_hesitant_pct`%
+
+
